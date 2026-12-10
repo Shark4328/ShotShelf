@@ -273,13 +273,14 @@ namespace ScreenLine
             refreshing = true;
             AutoHang.IsChecked = gallery.Store.State.AutoHang;
             refreshing = false;
-            selected.RemoveWhere(path => (pendingOnly && gallery.Contains(path)) || !gallery.Collected.Any(i => FileRules.SameFile(i.Path, path)));
-            int pending = gallery.Collected.Count(i => !gallery.Contains(i.Path));
+            // 选中项校验与待挂统计都走 Gallery 的哈希索引，不再逐项 Path.GetFullPath。
+            selected.RemoveWhere(path => (pendingOnly && gallery.Contains(path)) || !gallery.ContainsCollected(path));
+            int pending = gallery.PendingCount;
             PendingTab.Content = "待挂 " + pending; AllTab.Content = "全部 " + gallery.Collected.Count;
             PendingTab.Tag = pendingOnly ? "primary" : "quiet"; AllTab.Tag = pendingOnly ? "quiet" : "primary";
             double offset = scroll.VerticalOffset;
             thumbnails.Children.Clear(); choices.Clear(); pictures.Clear(); visiblePictures.Clear();
-            var items = gallery.Collected.Where(i => !pendingOnly || !gallery.Contains(i.Path)).OrderByDescending(i => i.Written).ToArray();
+            var items = gallery.Collected.Where(i => !pendingOnly || !gallery.IsHanging(i)).OrderByDescending(i => i.Written).ToArray();
             foreach (var item in items) AddChoice(item);
             Dispatcher.BeginInvoke(new Action(UpdateThumbnails), System.Windows.Threading.DispatcherPriority.Loaded);
             empty.Text = gallery.Collected.Count == 0 ? "图片篮子还是空的\n截图收集后会出现在这里" : "图片都挂好了\n切换到「全部」查看收集的图片";
@@ -294,7 +295,7 @@ namespace ScreenLine
 
         void AddChoice(CaptureItem item)
         {
-            bool mounted = gallery.Contains(item.Path);
+            bool mounted = gallery.IsHanging(item);
             var stack = new StackPanel();
             var image = new Grid { Height = thumbnailHeight };
             var picture = new Image { Stretch = Stretch.Uniform, Margin = new Thickness(7) }; pictures[item] = picture;
@@ -666,11 +667,11 @@ namespace ScreenLine
 
         void Mount()
         {
-            var items = gallery.Collected.Where(i => selected.Contains(i.Path) && !gallery.Contains(i.Path)).ToArray();
+            var items = gallery.Collected.Where(i => selected.Contains(i.Path) && !gallery.IsHanging(i)).ToArray();
             mounting = true;
             try { foreach (var item in items) hang(item); }
             finally { mounting = false; selected.Clear(); Refresh(); }
-            status.Text = "已挂上 " + items.Count(i => gallery.Contains(i.Path)) + " 张";
+            status.Text = "已挂上 " + items.Count(i => gallery.IsHanging(i)) + " 张";
         }
 
         void DeleteSelected()

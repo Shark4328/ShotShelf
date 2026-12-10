@@ -105,7 +105,7 @@ namespace ScreenLine
             {
                 ShotAction action = entry.Key;
                 var child = new MenuItem { Header = entry.Value, Style = bulkActionStyle };
-                child.Click += delegate { IsOpen = false; execute(action); };
+                child.Click += delegate { IsOpen = false; MenuGuard.Run(delegate { execute(action); }); };
                 child.MouseEnter += delegate { bulkClose.Stop(); };
                 child.MouseLeave += delegate { bulkClose.Start(); };
                 BulkActions.Add(action, child); BulkMenu.Items.Add(child);
@@ -171,7 +171,7 @@ namespace ScreenLine
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
             AutomationProperties.SetName(button, title);
-            button.Click += delegate { IsOpen = false; execute(action); };
+            button.Click += delegate { IsOpen = false; MenuGuard.Run(delegate { execute(action); }); };
             Actions.Add(action, button); return button;
         }
 

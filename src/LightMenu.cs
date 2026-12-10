@@ -117,7 +117,7 @@ namespace ScreenLine
                     Child = new Path { Data = Geometry.Parse(icons[icon]), Stroke = Brush(danger ? "#BB514E" : (primary ? "#2463AE" : "#667487")), StrokeThickness = 1.65, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round }
                 }
             };
-            entry.Click += delegate { action(); };
+            entry.Click += delegate { MenuGuard.Run(action); };
             Items.Add(entry);
             return entry;
         }
@@ -135,5 +135,27 @@ namespace ScreenLine
         }
 
         static SolidColorBrush Brush(string value) { return (SolidColorBrush)new BrushConverter().ConvertFromString(value); }
+    }
+
+    // 菜单动作统一兜底：MenuItem.Click 没有异常保护，失败时异常会一路冒到全局
+    // DispatcherUnhandledException 被静默吞掉，用户点了「全部取下」之类完全看不到原因。
+    // 由 DesktopController 在构造时注入日志与提示，菜单类本身不依赖控制器实例。
+    internal static class MenuGuard
+    {
+        internal static StateStore Store;
+        internal static Action<string> Notify;
+
+        internal static void Run(Action action)
+        {
+            if (action == null) return;
+            try { action(); }
+            catch (Exception error)
+            {
+                try { if (Store != null) Store.Log(error); }
+                catch (Exception) { }
+                try { if (Notify != null) Notify("操作未完成：" + error.Message); }
+                catch (Exception) { }
+            }
+        }
     }
 }

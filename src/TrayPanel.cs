@@ -164,7 +164,8 @@ namespace ScreenLine
 
         internal void OnAction(Button button, Action action)
         {
-            button.Click += delegate { Close(); action(); };
+            // 先关面板再执行；执行失败由 MenuGuard 记日志并提示，不再静默冒泡。
+            button.Click += delegate { Close(); MenuGuard.Run(action); };
         }
 
         internal void OnToggle(CheckBox toggle, bool initial, Action<bool> changed)

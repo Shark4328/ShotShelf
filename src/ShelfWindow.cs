@@ -345,13 +345,20 @@ namespace ScreenLine
                 {
                     card = new ShotCard(item, act, gallery, HangingItems);
                     var hovered = card;
-                    card.Surface.MouseEnter += delegate { Preview.Enter(hovered); };
-                    card.Surface.MouseLeave += delegate { Preview.Leave(hovered); };
-                    card.PreviewMouseDown += delegate { scrollHover.Stop(); trackingScrollHover = false; Preview.Dismiss(); };
-                    card.Grip.MouseEnter += delegate { Preview.Dismiss(); };
+                    // 事件处理委托保存在卡片上，Dispose 时才能成对解绑；
+                    // 旧实现用匿名委托直接 +=，拆下的卡片永远解绑不掉。
+                    card.EnterHandler = delegate { Preview.Enter(hovered); };
+                    card.LeaveHandler = delegate { Preview.Leave(hovered); };
+                    card.DownHandler = delegate { scrollHover.Stop(); trackingScrollHover = false; Preview.Dismiss(); };
+                    card.GripEnterHandler = delegate { Preview.Dismiss(); };
+                    card.Surface.MouseEnter += card.EnterHandler;
+                    card.Surface.MouseLeave += card.LeaveHandler;
+                    card.PreviewMouseDown += card.DownHandler;
+                    card.Grip.MouseEnter += card.GripEnterHandler;
                     card.ApplyTheme(Appearance, gallery.Items.IndexOf(item));
                     var mounted = card;
-                    card.Grip.Click += async delegate { await ReleasePhoto(mounted); };
+                    card.ReleaseHandler = async delegate { await ReleasePhoto(mounted); };
+                    card.Grip.Click += card.ReleaseHandler;
                     cards.Add(item.Path, card);
                     content.Children.Add(card);
                 }
@@ -365,7 +372,7 @@ namespace ScreenLine
                 ? (gallery.Store.State.CollectClipboard ? "Win + PrtScn · 剪贴板截图会自动挂上" : "Win + PrtScn · 或开启剪贴板截图收集")
                 : "截图会先收好，需要时再挂上绳子";
             openBasket.Visibility = gallery.Store.State.AutoHang ? Visibility.Collapsed : Visibility.Visible;
-            int pending = gallery.Collected.Count(i => !gallery.Contains(i.Path));
+            int pending = gallery.PendingCount;
             if (pending > pendingPictures && Revealed && !flights.Any(flight => flight.Collecting || flight.Falling)) BasketReceived();
             pendingPictures = pending; basketCount.Text = pending.ToString();
             System.Windows.Automation.AutomationProperties.SetItemStatus(BasketButton, basketCount.Text + " 张待挂");
@@ -376,7 +383,13 @@ namespace ScreenLine
         void LayoutCards()
         {
             double available = PhotoWidth;
-            var hanging = gallery.Items.Where(item => !cards[item.Path].Detached).ToArray();
+            // cards 与 gallery.Items 可能短暂不同步（异步导入、异常中断的刷新），
+            // 直接索引字典会抛 KeyNotFoundException 并被全局处理器吞掉，货架布局从此静默停止更新。
+            var hanging = gallery.Items.Where(item =>
+            {
+                ShotCard found;
+                return cards.TryGetValue(item.Path, out found) && !found.Detached;
+            }).ToArray();
             content.Width = Math.Max(available, hanging.Length * 172 + 32);
             content.Height = 220;
             scrollMotion.Target = Math.Max(0, Math.Min(ScrollLimit, scrollMotion.Target));
@@ -389,7 +402,8 @@ namespace ScreenLine
             Canvas.SetTop(hint, 56);
             for (int i = 0; i < hanging.Length; i++)
             {
-                ShotCard card = cards[hanging[i].Path];
+                ShotCard card;
+                if (!cards.TryGetValue(hanging[i].Path, out card)) continue;
                 double x = (content.Width - hanging.Length * 172) / 2 + i * 172;
                 card.Place(x, !Revealed);
                 card.Frame(0, ropeMotion.Position, LineWidth, viewport.HorizontalOffset);
@@ -410,9 +424,17 @@ namespace ScreenLine
             envelopeImage.Apply(theme); textClip.Apply(theme, 2);
             Point hook = PictureBasket.Hook(theme); basketTurn.CenterX = hook.X; basketTurn.CenterY = hook.Y;
             drawnWidth = -1; DrawRope();
-            for (int i = 0; i < gallery.Items.Count; i++) cards[gallery.Items[i].Path].ApplyTheme(theme, i);
+            for (int i = 0; i < gallery.Items.Count; i++)
+            {
+                ShotCard card;
+                if (cards.TryGetValue(gallery.Items[i].Path, out card)) card.ApplyTheme(theme, i);
+            }
             foreach (var flight in flights) flight.ApplyTheme(theme);
-            foreach (var entry in pins) entry.Value.ApplyTheme(theme, cards[entry.Key].ColorIndex);
+            foreach (var entry in pins)
+            {
+                ShotCard card;
+                if (cards.TryGetValue(entry.Key, out card)) entry.Value.ApplyTheme(theme, card.ColorIndex);
+            }
         }
 
         void DrawRope()
@@ -942,6 +964,10 @@ namespace ScreenLine
         public LineTheme Appearance { get; private set; }
         public int ColorIndex { get; private set; }
         internal double MountX { get { return xMotion.Target; } }
+        // ShelfWindow.Update() 注册的五个事件处理委托；留着引用才能在 Dispose 里成对解绑。
+        internal MouseEventHandler EnterHandler, LeaveHandler, GripEnterHandler;
+        internal MouseButtonEventHandler DownHandler;
+        internal RoutedEventHandler ReleaseHandler;
 
         public ShotCard(CaptureItem item, Action<ShotAction, CaptureItem> act, Gallery gallery, Func<CaptureItem[]> hangingItems)
         {
@@ -1053,7 +1079,7 @@ namespace ScreenLine
 
         public bool UpdateImage()
         {
-            if (displayed == Item.Image) return false;
+            if (IsDisposed || displayed == Item.Image) return false;
             displayed = Item.Image;
             menu.SetDetails(displayed.PixelWidth + " × " + displayed.PixelHeight);
             photo.Source = displayed.Thumbnail;
@@ -1211,7 +1237,33 @@ namespace ScreenLine
             Nudge(3);
             flash.Stop(); flash.Start();
         }
-        public void Dispose() { IsDisposed = true; hold.Stop(); flash.Stop(); menu.IsOpen = false; }
+        public void Dispose()
+        {
+            // 「取下全部」一次拆 50 张卡，Dispose 可能被重复调用（Closed 与 Update 都会走到），必须幂等。
+            if (IsDisposed) return;
+            IsDisposed = true;
+            hold.Stop(); flash.Stop(); menu.IsOpen = false;
+            // 解绑货架侧注册的事件，避免被拆下的卡片仍被货架与预览窗口引用。
+            if (EnterHandler != null) Surface.MouseEnter -= EnterHandler;
+            if (LeaveHandler != null) Surface.MouseLeave -= LeaveHandler;
+            if (DownHandler != null) PreviewMouseDown -= DownHandler;
+            if (GripEnterHandler != null) Grip.MouseEnter -= GripEnterHandler;
+            if (ReleaseHandler != null) Grip.Click -= ReleaseHandler;
+            EnterHandler = null; LeaveHandler = null; DownHandler = null; GripEnterHandler = null; ReleaseHandler = null;
+            // 停掉进行中的动画，否则 BeginAnimation 仍持有卡片与位图直到动画结束。
+            BeginAnimation(OpacityProperty, null);
+            Surface.BeginAnimation(OpacityProperty, null);
+            close.BeginAnimation(OpacityProperty, null);
+            copied.BeginAnimation(OpacityProperty, null);
+            // 每张卡片自带 2 个 DropShadowEffect + 1 个 BitmapCache + 位图，
+            // 不主动释放会一直攒到 GC 才回收 GPU 资源。
+            photo.Source = null;
+            photo.Clip = null;
+            displayed = null;
+            Surface.CacheMode = null;
+            Surface.Effect = null;
+            copied.Effect = null;
+        }
     }
 
     internal sealed class DragPreview : Window

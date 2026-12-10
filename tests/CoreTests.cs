@@ -557,6 +557,121 @@ namespace ScreenLine.Tests
                 Check(images.Count(image => field.GetValue(image) != null) <= 64 && field.GetValue(images[0]) == null);
                 Check(images[0].Thumbnail.PixelHeight == 4);
             });
+            Run("路径键：Normalize 与 SameKey 组合等价于 SameFile", delegate
+            {
+                string folder = Path.Combine(root, "键等价");
+                string lower = Path.Combine(folder, "mixedcase.png"), upper = Path.Combine(folder, "MIXEDCASE.PNG");
+                string other = Path.Combine(folder, "other.png");
+                string lowerKey = FileRules.Normalize(lower), upperKey = FileRules.Normalize(upper), otherKey = FileRules.Normalize(other);
+                Check(FileRules.SameKey(lowerKey, upperKey), "规范化键大小写不敏感");
+                Check(!FileRules.SameKey(lowerKey, otherKey), "不同路径的键不相等");
+                Check(FileRules.SameFile(lower, upper) == FileRules.SameKey(lowerKey, upperKey), "SameFile 与 SameKey 在大小写场景结论一致");
+                Check(FileRules.SameFile(lower, other) == FileRules.SameKey(lowerKey, otherKey), "SameFile 与 SameKey 在不同文件场景结论一致");
+                Check(FileRules.Normalize(lowerKey) == lowerKey, "规范化是幂等的");
+                string relative = Path.Combine(folder, "..", "键等价", "mixedcase.png");
+                Check(FileRules.SameKey(FileRules.Normalize(relative), lowerKey), "相对路径规范化后落到同一个键");
+            });
+            Run("图片条目：键与规范化路径一致且构造时一次算好", delegate
+            {
+                string file = WritePicture("键条目.png", 41);
+                var item = new CaptureItem(file, ImageContent.Read(file));
+                Check(item.Key == item.Path, "键与规范化路径一致");
+                Check(item.Key == FileRules.Normalize(file), "键等于规范化后的路径");
+                Check(item.Path == FileRules.Normalize(item.Path), "路径本身已规范化");
+            });
+            Run("图架索引：增删改后 Contains 与待挂统计始终与列表一致", delegate
+            {
+                var gallery = new Gallery(new StateStore(Path.Combine(root, "index-sync-profile")));
+                string one = WritePicture("索引_1.png", 21), two = WritePicture("索引_2.png", 22), three = WritePicture("索引_3.png", 23);
+                ImageContent imageOne = ImageContent.Read(one), imageTwo = ImageContent.Read(two), imageThree = ImageContent.Read(three);
+
+                Check(!gallery.Contains(one) && !gallery.ContainsCollected(one) && gallery.PendingCount == 0, "空图架索引为空");
+
+                gallery.Collect(one, imageOne);
+                Check(!gallery.Contains(one) && gallery.ContainsCollected(one) && gallery.PendingCount == 1, "只收集不挂图时索引与待挂统计正确");
+
+                gallery.Add(one, imageOne);
+                Check(gallery.Contains(one) && gallery.PendingCount == 0, "挂上后待挂归零");
+
+                gallery.Add(two, imageTwo);
+                Check(gallery.Contains(two) && gallery.Collected.Count == 2 && gallery.PendingCount == 0, "第二张挂上后索引同步");
+
+                gallery.Remove(gallery.Items.Single(item => FileRules.SameKey(item.Key, FileRules.Normalize(two))));
+                Check(!gallery.Contains(two) && gallery.ContainsCollected(two) && gallery.PendingCount == 1, "取下后挂图索引移除、收集索引保留");
+
+                gallery.Collect(three, imageThree);
+                Check(gallery.PendingCount == 2 && gallery.ContainsCollected(three), "新增收集项后待挂统计增加");
+
+                gallery.RemoveMany(new[] { gallery.Items.Single() });
+                // 取下后 Items 为空、Collected 仍有 one/two/three 三张，待挂数应为 3。
+                Check(!gallery.Contains(one) && gallery.ContainsCollected(one) && gallery.PendingCount == 3, "批量取下后索引同步");
+
+                gallery.Forget(gallery.Collected.Single(item => FileRules.SameKey(item.Key, FileRules.Normalize(one))));
+                Check(!gallery.ContainsCollected(one) && gallery.PendingCount == 2, "遗忘后收集索引移除");
+
+                Check(!gallery.Contains(one.ToUpperInvariant()) && gallery.ContainsCollected(two.ToUpperInvariant()), "索引大小写不敏感");
+
+                File.Delete(two); File.Delete(three);
+                gallery.Prune();
+                Check(gallery.Items.Count == 0 && gallery.Collected.Count == 0 && gallery.PendingCount == 0, "清理失效文件后索引清空");
+            });
+            Run("图架索引：同路径重复项不会让待挂统计与旧实现不一致", delegate
+            {
+                var gallery = new Gallery(new StateStore(Path.Combine(root, "index-duplicate-profile")));
+                string one = WritePicture("重复_1.png", 51), two = WritePicture("重复_2.png", 52);
+                gallery.Add(one, ImageContent.Read(one));
+                gallery.Add(two, ImageContent.Read(two));
+                var itemOne = gallery.Items.Single(item => FileRules.SameKey(item.Key, FileRules.Normalize(one)));
+                gallery.Replace(itemOne, two);
+                Check(gallery.Collected.Count == 2 && gallery.Items.Count == 2, "替换后出现同路径重复项");
+                Check(gallery.PendingCount == gallery.Collected.Count(item => !gallery.Items.Any(hanging => FileRules.SameFile(hanging.Path, item.Path))),
+                    "重复路径下哈希索引与逐项比较结论一致");
+                Check(gallery.PendingCount == 0, "重复项都已在绳子上，待挂为零");
+            });
+            Run("图架索引：保存失败回滚后索引仍与列表一致", delegate
+            {
+                var store = new StateStore(Path.Combine(root, "index-rollback-profile"));
+                var gallery = new Gallery(store);
+                string one = WritePicture("回滚_1.png", 31), two = WritePicture("回滚_2.png", 32), three = WritePicture("回滚_3.png", 33);
+                gallery.Add(one, ImageContent.Read(one));
+                gallery.Add(two, ImageContent.Read(two));
+                gallery.Collect(three, ImageContent.Read(three));
+
+                using (var locked = new FileStream(Path.Combine(store.Root, "state.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    bool removeManyFailed = false, clearFailed = false, forgetFailed = false, replaceFailed = false;
+
+                    try { gallery.RemoveMany(new[] { gallery.Items[0] }); } catch (IOException) { removeManyFailed = true; }
+                    Check(removeManyFailed && gallery.Items.Count == 2 && gallery.Contains(one) && gallery.Contains(two), "批量取下回滚后挂图索引完整");
+                    Check(gallery.PendingCount == 1 && gallery.ContainsCollected(three), "批量取下回滚后待挂统计不变");
+
+                    try { gallery.Clear(); } catch (IOException) { clearFailed = true; }
+                    Check(clearFailed && gallery.Items.Count == 2 && gallery.Contains(one) && gallery.Contains(two), "全部取下回滚后挂图索引完整");
+
+                    var itemTwo = gallery.Items[1];
+                    try { gallery.Forget(itemTwo); } catch (IOException) { forgetFailed = true; }
+                    Check(forgetFailed && gallery.Contains(two) && gallery.ContainsCollected(two) && gallery.Collected.Count == 3, "遗忘回滚后两个索引完整");
+
+                    try { gallery.Replace(itemTwo, one); } catch (IOException) { replaceFailed = true; }
+                    Check(replaceFailed && gallery.Contains(two) && gallery.Collected.Count == 3, "替换回滚后索引完整");
+                }
+
+                gallery.RemoveMany(new[] { gallery.Items[0] });
+                Check(gallery.Items.Count == 1 && !gallery.Contains(one) && gallery.Contains(two), "锁释放后批量取下成功且索引同步");
+            });
+            Run("自动清理：移入回收站的字节单独累计，目录内占用如实统计", delegate
+            {
+                string inbox = Path.Combine(root, "cleanup-recycled", "Captures");
+                DateTime now = new DateTime(2026, 11, 3, 12, 0, 0, DateTimeKind.Utc);
+                string expired = CleanupFile(inbox, "旧.png", 400, now.AddDays(-4));
+                string recent = CleanupFile(inbox, "新.png", 600, now.AddSeconds(-1));
+                var result = CaptureCleanup.Run(inbox, new CleanupOptions { Days = 3, ThresholdMb = 500, NowUtc = now });
+                Check(!File.Exists(expired) && File.Exists(recent), "过期文件移走、近期文件保留");
+                Check(result.Deleted == 1 && result.FreedBytes == 400 && result.RecycledBytes == 400, "移入回收站的字节单独累计");
+                Check(result.RemainingBytes == 600 && result.ReachedThreshold, "目录内占用只统计仍在收集目录里的文件");
+                string text = CleanupRules.Describe(result, 500);
+                Check(text.Contains("回收站") && text.Contains("400 B"), "文案如实说明回收站仍占用磁盘");
+            });
             Console.WriteLine("核心测试：{0} 通过，{1} 失败", passed, failed);
             Environment.ExitCode = failed == 0 ? 0 : 1;
         }

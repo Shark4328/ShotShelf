@@ -97,7 +97,7 @@ namespace ScreenLine
             var content = new FrameworkElementFactory(typeof(ContentPresenter));
             content.SetBinding(ContentPresenter.ContentProperty, new System.Windows.Data.Binding("Items[0]") { RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent });
             Template = new ControlTemplate(typeof(ContextMenu)) { VisualTree = content };
-            Opened += delegate { Refresh(); };
+            Opened += delegate { exportPending = false; Refresh(); };
             Closed += delegate { close.Stop(); SelectedMenu.IsSubmenuOpen = false; AllMenu.IsSubmenuOpen = false; };
             PreviewKeyDown += delegate(object sender, KeyEventArgs args) { if (args.Key == Key.Escape) { IsOpen = false; args.Handled = true; } };
         }
@@ -109,17 +109,31 @@ namespace ScreenLine
             if (!IsOpen || !SelectedMenu.IsEnabled || exportPending) return;
             DependencyObject source = args.OriginalSource as DependencyObject;
             bool onSelectedRow = false;
-            for (int guard = 0; source != null && guard < 16 && !onSelectedRow; guard++)
+            for (int guard = 0; source != null && guard < 16; guard++)
             {
-                if (ReferenceEquals(source, selectedShell) || ReferenceEquals(source, SelectedMenu)) onSelectedRow = true;
-                else source = VisualTreeHelper.GetParent(source);
+                if (ReferenceEquals(source, selectedShell) || ReferenceEquals(source, SelectedMenu)) { onSelectedRow = true; break; }
+                // 命中的是子菜单项或「导出全部」行：交给它们自己的 Click 处理，
+                // 不能在这里当成「点击所选行」触发文件夹导出。
+                if (source is MenuItem) return;
+                var visual = source as Visual;
+                if (visual == null) break;
+                source = VisualTreeHelper.GetParent(visual);
             }
             if (!onSelectedRow) return;
             exportPending = true;
             close.Stop();
+            // 同一个按下事件稍后还会走到 header 上用 handledEventsToo 注册的 down/up 处理器，
+            // 它们看到 !IsOpen 就直接返回；这里同时关掉子菜单，
+            // 否则导出对话框弹出后还会冒出一个孤儿子菜单并把焦点拉回去。
             IsOpen = false;
+            SelectedMenu.IsSubmenuOpen = false;
+            AllMenu.IsSubmenuOpen = false;
             Dispatcher.BeginInvoke(new Action(delegate
             {
+                // 导出回调排在 Input 优先级，先入队；这里再次确认菜单与子菜单都已关闭。
+                SelectedMenu.IsSubmenuOpen = false;
+                AllMenu.IsSubmenuOpen = false;
+                IsOpen = false;
                 exportPending = false;
                 exportAction(ExportScope.Selected, ExportFormat.Folder);
             }), System.Windows.Threading.DispatcherPriority.Input);
@@ -147,10 +161,12 @@ namespace ScreenLine
             header.MouseEnter += delegate { close.Stop(); header.IsSubmenuOpen = true; };
             // 真实鼠标点击时 MenuItem / Menu 可能先把路由事件标记为已处理，普通 += 会收不到；
             // 用 handledEventsToo 注册按下与抬起，保证已选中时「导出所选」一定能响应。
+            // 菜单已关闭或正在导出时必须直接返回：否则同一个按下事件在隧道阶段已经触发导出并关闭菜单，
+            // 这里又把子菜单展开并排一个 child.Focus()，导出对话框弹出后焦点会被拉回孤儿子菜单。
             MouseButtonEventHandler down = delegate(object sender, MouseButtonEventArgs args)
             {
                 close.Stop();
-                if (!header.IsEnabled) return;
+                if (!IsOpen || exportPending || !header.IsEnabled) return;
                 header.IsSubmenuOpen = true;
                 header.Dispatcher.BeginInvoke(new Action(delegate
                 {
@@ -166,10 +182,10 @@ namespace ScreenLine
             };
             // 抬起阶段兜底：若 MenuItem 在抬起时切换关闭子菜单，或焦点转移让菜单消失，
             // 这里重新展开并停掉关闭计时器。触发导出由菜单根的隧道按下处理，
-            // 不再依赖抬起事件（实测它到达不了 header）。
+            // 不再依赖抬起事件（实测它到达不了 header）。菜单已关闭或正在导出时同样不再展开。
             MouseButtonEventHandler up = delegate(object sender, MouseButtonEventArgs args)
             {
-                if (!header.IsEnabled) return;
+                if (!IsOpen || exportPending || !header.IsEnabled) return;
                 close.Stop();
                 header.IsSubmenuOpen = true;
             };

@@ -195,6 +195,10 @@ namespace ScreenLine
                     int code = error.HResult & 65535;
                     if (attempt == 4 || (code != 32 && code != 33 && code != 1175)) throw;
                     // 索引或杀毒扫描短暂占用时重试，仍以原子替换保护已有文件。
+                    // attempt 取 0..4 共 5 次尝试，但 attempt==4 时在 Sleep 之前就 throw，
+                    // 所以实际只有 4 次等待，总预算 4×30ms ≈ 120ms（杀软/索引器占用通常 100~500ms，
+                    // 预算再低就等于没有重试）。这里刻意不做异步化：RemoveMany/Forget/Replace/Clear
+                    // 全靠 Save() 在 UI 线程同步抛异常来回滚，改成异步等待会破坏失败回滚语义。
                     System.Threading.Thread.Sleep(30);
                 }
             }
@@ -211,9 +215,19 @@ namespace ScreenLine
             return Path.GetFullPath(path).StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
         }
 
+        // Path.GetFullPath 在 .NET Framework 上会 P/Invoke GetFullPathName，
+        // 热点循环里每比较一次就调用两次会把界面卡死；规范化后的键只算一次。
+        public static string Normalize(string path) { return Path.GetFullPath(path); }
+
         public static bool SameFile(string a, string b)
         {
-            return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+            return string.Equals(Normalize(a), Normalize(b), StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 两端都已规范化时直接比较，不再触发系统调用。
+        public static bool SameKey(string a, string b)
+        {
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -505,12 +519,16 @@ namespace ScreenLine
     internal sealed class CaptureItem
     {
         public readonly string Path;
+        // 构造时一次性规范化好的路径键；Gallery 索引与所有路径比较都复用它，
+        // 避免每次比较都调用两次 Path.GetFullPath（每次都是一次系统调用）。
+        public readonly string Key;
         public ImageContent Image;
         public DateTime Written;
 
         public CaptureItem(string path, ImageContent image)
         {
-            Path = System.IO.Path.GetFullPath(path);
+            Path = FileRules.Normalize(path);
+            Key = Path;
             Image = image.ForFile(Path);
             Written = File.GetLastWriteTimeUtc(Path);
         }
@@ -522,17 +540,54 @@ namespace ScreenLine
         public readonly List<CaptureItem> Collected = new List<CaptureItem>();
         public readonly StateStore Store;
         public event Action Changed;
+        // 挂图与收集的路径索引：Contains / 待挂统计从「逐项比较 + 每项两次系统调用」
+        // 降为一次哈希查询。所有增删 Items / Collected 的分支（含回滚）都必须重建索引。
+        readonly HashSet<string> hangingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> collectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         public Gallery(StateStore store) { Store = store; }
 
-        public bool Contains(string path) { return Items.Any(i => FileRules.SameFile(i.Path, path)); }
+        // Normalize 是即时调用（不再藏在 Any 的 lambda 里短路），空值/非法路径会直接抛异常，
+        // 所以查询入口先做空值防御，保持与旧实现「列表为空时不抛」一致的宽容度。
+        public bool Contains(string path) { return !string.IsNullOrEmpty(path) && hangingKeys.Contains(FileRules.Normalize(path)); }
+
+        public bool ContainsCollected(string path) { return !string.IsNullOrEmpty(path) && collectedKeys.Contains(FileRules.Normalize(path)); }
+
+        // 已经有规范化键的条目直接查索引，零系统调用。
+        public bool IsHanging(CaptureItem item) { return item != null && hangingKeys.Contains(item.Key); }
+
+        public bool IsCollected(CaptureItem item) { return item != null && collectedKeys.Contains(item.Key); }
+
+        // 图片篮子里还没挂上绳子的数量：只做哈希查询，不再逐项比较路径。
+        public int PendingCount
+        {
+            get
+            {
+                int pending = 0;
+                for (int i = 0; i < Collected.Count; i++)
+                    if (!hangingKeys.Contains(Collected[i].Key)) pending++;
+                return pending;
+            }
+        }
+
+        // 每次列表变动后整体重建索引：增删都很稀疏（一次操作对应一次整表序列化落盘），
+        // 重建的代价远小于旧实现里 O(n×2) 次 GetFullPathName 系统调用，也杜绝索引与列表脱节。
+        void Reindex()
+        {
+            hangingKeys.Clear();
+            collectedKeys.Clear();
+            for (int i = 0; i < Items.Count; i++) hangingKeys.Add(Items[i].Key);
+            for (int i = 0; i < Collected.Count; i++) collectedKeys.Add(Collected[i].Key);
+        }
 
         public CaptureItem Collect(string path, ImageContent image)
         {
-            var item = Collected.FirstOrDefault(i => FileRules.SameFile(i.Path, path));
+            string key = FileRules.Normalize(path);
+            var item = Collected.FirstOrDefault(i => FileRules.SameKey(i.Key, key));
             if (item != null) return item;
             item = new CaptureItem(path, image);
             Collected.Add(item);
+            Reindex();
             Save();
             Notify();
             return item;
@@ -540,12 +595,14 @@ namespace ScreenLine
 
         public void Add(string path, ImageContent image)
         {
-            if (Contains(path)) return;
-            var item = Collected.FirstOrDefault(i => FileRules.SameFile(i.Path, path));
+            string key = FileRules.Normalize(path);
+            if (hangingKeys.Contains(key)) return;
+            var item = Collected.FirstOrDefault(i => FileRules.SameKey(i.Key, key));
             if (item == null) { item = new CaptureItem(path, image); Collected.Add(item); }
             else if (item.Image != image) { item.Image = image.ForFile(path); item.Written = File.GetLastWriteTimeUtc(path); }
             Items.Add(item);
             if (Items.Count > 50) Items.RemoveAt(0);
+            Reindex();
             Save();
             Notify();
         }
@@ -553,6 +610,7 @@ namespace ScreenLine
         public void Remove(CaptureItem item)
         {
             Items.Remove(item);
+            Reindex();
             Save();
             Notify();
         }
@@ -562,15 +620,21 @@ namespace ScreenLine
             var removed = new HashSet<CaptureItem>(items);
             var previous = Items.ToArray();
             if (Items.RemoveAll(item => removed.Contains(item)) == 0) return;
+            Reindex();
             try { Save(); }
-            catch { Items.Clear(); Items.AddRange(previous); Store.State.Images = Items.Select(i => i.Path).ToList(); throw; }
+            catch { Items.Clear(); Items.AddRange(previous); Reindex(); Store.State.Images = Items.Select(i => i.Path).ToList(); throw; }
             Notify();
         }
 
         public void Clear()
         {
+            // 与 RemoveMany 保持同一套语义：Save() 失败时把内存里的挂图恢复原样再抛出，
+            // 否则界面卡片还在、内存列表已空，异常又被全局处理器吞掉，用户完全看不到原因。
+            var previous = Items.ToArray();
             Items.Clear();
-            Save();
+            Reindex();
+            try { Save(); }
+            catch { Items.Clear(); Items.AddRange(previous); Reindex(); Store.State.Images = Items.Select(i => i.Path).ToList(); throw; }
             Notify();
         }
 
@@ -579,11 +643,13 @@ namespace ScreenLine
             int hanging = Items.IndexOf(item), collected = Collected.IndexOf(item);
             Items.Remove(item);
             Collected.Remove(item);
+            Reindex();
             try { Save(); }
             catch
             {
                 if (hanging >= 0) Items.Insert(hanging, item);
                 if (collected >= 0) Collected.Insert(collected, item);
+                Reindex();
                 Store.State.Images = Items.Select(i => i.Path).ToList();
                 Store.State.Collection = Collected.Select(i => i.Path).ToList();
                 throw;
@@ -598,11 +664,13 @@ namespace ScreenLine
             var copy = new CaptureItem(path, item.Image);
             if (hanging >= 0) Items[hanging] = copy;
             Collected[collected] = copy;
+            Reindex();
             try { Save(); }
             catch
             {
                 if (hanging >= 0) Items[hanging] = item;
                 Collected[collected] = item;
+                Reindex();
                 Store.State.Images = Items.Select(i => i.Path).ToList();
                 Store.State.Collection = Collected.Select(i => i.Path).ToList();
                 throw;
@@ -616,6 +684,7 @@ namespace ScreenLine
             int removed = Items.RemoveAll(i => !File.Exists(i.Path));
             removed += Collected.RemoveAll(i => !File.Exists(i.Path));
             if (removed == 0) return;
+            Reindex();
             Save();
             Notify();
         }

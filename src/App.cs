@@ -19,9 +19,9 @@ using Forms = System.Windows.Forms;
 [assembly: AssemblyTitle("ShotShelf · 图架")]
 [assembly: AssemblyProduct("ShotShelf")]
 [assembly: AssemblyDescription("图架：把截图挂在屏幕上沿，随手复制、拖拽和保存。")]
-[assembly: AssemblyVersion("1.0.8.0")]
-[assembly: AssemblyFileVersion("1.0.8.0")]
-[assembly: AssemblyInformationalVersion("1.0.8")]
+[assembly: AssemblyVersion("1.0.9.0")]
+[assembly: AssemblyFileVersion("1.0.9.0")]
+[assembly: AssemblyInformationalVersion("1.0.9")]
 
 namespace ScreenLine
 {
@@ -65,6 +65,9 @@ namespace ScreenLine
         public DesktopController(StateStore store, string screenshots, bool automaticUpdates = true)
         {
             this.automaticUpdates = automaticUpdates;
+            // 菜单项没有异常保护，注入日志与提示后由 MenuGuard 统一兜底。
+            MenuGuard.Store = store;
+            MenuGuard.Notify = Notice;
             Gallery = new Gallery(store);
             Texts = new TextCollection(store);
             Captures = new CapturePipeline(Gallery, Application.Current.Dispatcher, screenshots);
@@ -140,10 +143,16 @@ namespace ScreenLine
             more.Separator();
             more.AddAction("添加图片…", "add", async delegate
             {
-                var picker = new OpenFileDialog { Title = "添加图片", Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff", Multiselect = true };
-                if (picker.ShowDialog() != true) return;
-                foreach (string file in picker.FileNames)
-                    if (!await Captures.Import(file, null, true)) Notice("无法读取图片：" + Path.GetFileName(file));
+                // Import 现在只把「读图解码」阶段的异常归为坏图，保存等阶段的异常会继续抛出；
+                // async void 里不能让异常逃到全局处理器被静默吞掉，这里就地记录并提示。
+                try
+                {
+                    var picker = new OpenFileDialog { Title = "添加图片", Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff", Multiselect = true };
+                    if (picker.ShowDialog() != true) return;
+                    foreach (string file in picker.FileNames)
+                        if (!await Captures.Import(file, null, true)) Notice("无法读取图片：" + Path.GetFileName(file));
+                }
+                catch (Exception error) { store.Log(error); Notice("添加图片未完成：" + error.Message); }
             });
             more.AddAction("打开收集文件夹", "folder", delegate
             {
@@ -368,7 +377,9 @@ namespace ScreenLine
                 try { Gallery.Store.Save(); }
                 catch (Exception error) { Gallery.Store.Log(error); }
                 if (notify)
-                    Notice("截图占用仍高于 " + state.AutoCleanThresholdMb + " MB，剩余 " + CleanupRules.FormatBytes(result.RemainingBytes) + "；正在使用的图片已保留。");
+                    Notice("截图占用仍高于 " + state.AutoCleanThresholdMb + " MB，剩余 " + CleanupRules.FormatBytes(result.RemainingBytes)
+                        + "；正在使用的图片已保留。"
+                        + (result.RecycledBytes > 0 ? "另有 " + CleanupRules.FormatBytes(result.RecycledBytes) + " 已移到回收站，清空回收站后才会释放磁盘空间。" : ""));
                 return result;
             }
             catch (Exception error)
@@ -578,6 +589,12 @@ namespace ScreenLine
             tray.Dispose();
             icon.Dispose();
             Shelf.Close();
+            // MenuGuard 持有的是实例方法委托，静态字段本身就是 GC root：
+            // 不解除会让整棵对象图（Shelf/Gallery/Captures/托盘图标）无法回收，
+            // 更糟的是启动失败路径上排队的菜单 Click 会在已销毁的控制器上调 Notice，弹出孤儿提示窗口。
+            // 纯赋值，重复调用安全。
+            MenuGuard.Store = null;
+            MenuGuard.Notify = null;
         }
 
         async Task RefreshEditedImage(string path)

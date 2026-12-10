@@ -110,13 +110,30 @@ namespace ScreenLine
 
         // 统一判定「单张图片本身损坏或无法解码」：这类错误只应跳过该文件，
         // 不应中断整批恢复，也不应冒泡成启动失败或运行期未处理异常。
+        // 只允许作用在「读图解码」这一层；Save / gallery / Arrived 的异常必须走正常失败路径，
+        // 否则保存失败会被当成坏图静默吞掉。
         internal static bool IsBadImage(Exception error)
         {
+            // FileFormatException 继承 IOException，必须显式列出，否则会被外层的 IOException 分支抢走。
             return error is InvalidDataException
+                || error is System.IO.FileFormatException
                 || error is ArgumentException
                 || error is OverflowException
                 || error is System.Runtime.InteropServices.COMException
                 || error is NotSupportedException;
+        }
+
+        // 只包住解码调用：坏图在这里被识别并跳过，其余阶段的异常照常按失败处理。
+        async Task<ImageContent> ReadImage(string path)
+        {
+            try { return await Task.Run(() => ImageContent.Read(path)); }
+            catch (Exception error)
+            {
+                if (!IsBadImage(error)) throw;
+                gallery.Store.Log(error);
+                if (Failed != null) Failed("这张图片暂时无法读取，已跳过。");
+                return null;
+            }
         }
 
         void AttachWatcher()
@@ -167,21 +184,48 @@ namespace ScreenLine
         async void ProcessFile(string path)
         {
             processing.Add(path);
-            bool complete;
+            bool complete = false;
+            Exception failure = null;
             try { complete = await Import(path, CaptureSource.Folder, true); }
+            catch (Exception error) { failure = error; }
             finally { processing.Remove(path); }
             if (disposed) return;
-            if (complete) { seen.Add(path); pending.Remove(path); }
-            else if (pending.ContainsKey(path) && ++pending[path] >= 20) pending.Remove(path);
+            if (complete) { seen.Add(path); pending.Remove(path); return; }
+            if (!pending.ContainsKey(path))
+            {
+                // 待处理表里已经没有这个文件（期间被重新排队或已另行处理）：只记一次日志，不再无限重试。
+                if (failure != null)
+                {
+                    try { gallery.Store.Log(failure); }
+                    catch (Exception) { }
+                }
+                return;
+            }
+            if (++pending[path] < 20) return;
+            // 达到重试上限：彻底放弃。旧实现里 Import 抛异常时 complete 永不赋值，
+            // pending 既不计数也不移除，Tick 会每 200ms 无限重试并把 error.log 撑爆。
+            pending.Remove(path);
+            // 只有异常路径才写 seen：Import 返回 false 的正常失败可能只是文件被别的进程长时间独占，
+            // 锁释放后还要允许 watcher 事件重新排队（旧实现达上限时也只移除 pending、不写 seen）。
+            if (failure != null) seen.Add(path);
+            // 放弃时无条件记一条日志：正常失败路径原本零日志零提示，用户完全看不到这张图为什么没进来。
+            // 只在放弃这一刻写一次，不会退化成每 200ms 写日志。
+            try
+            {
+                gallery.Store.Log(failure ?? new InvalidOperationException("导入已放弃（重试 20 次仍失败）：" + path));
+            }
+            catch (Exception) { }
         }
 
         public async Task<bool> Import(string path, CaptureSource? source, bool announce)
         {
-            if (source.HasValue ? gallery.Collected.Any(i => FileRules.SameFile(i.Path, path)) : gallery.Contains(path)) return true;
+            if (source.HasValue ? gallery.ContainsCollected(path) : gallery.Contains(path)) return true;
             string copy = null;
             try
             {
-                ImageContent image = await Task.Run(() => ImageContent.Read(path));
+                ImageContent image = await ReadImage(path);
+                // 坏图已在读图阶段识别并记录，按「已处理」收尾，避免 Tick 反复重试同一个坏文件。
+                if (image == null) return true;
                 if (disposed) return false;
                 if (source.HasValue && !receipts.Accept(image.Fingerprint, source.Value, DateTime.UtcNow)) return true;
                 if (!source.HasValue && !FileRules.IsInside(path, gallery.Store.Inbox))
@@ -202,20 +246,14 @@ namespace ScreenLine
                 }
                 return true;
             }
+            // 保存、写入篮子、到达动画等阶段的异常一律按「本次失败」返回，
+            // 不再被 IsBadImage 误判成坏图而静默吞掉。
             catch (IOException) { return false; }
             catch (NotSupportedException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
-            catch (Exception error)
-            {
-                if (!IsBadImage(error)) throw;
-                // 与启动恢复使用同一分类：记录一次并跳过坏文件，不再反复重试。
-                gallery.Store.Log(error);
-                if (Failed != null) Failed("这张图片暂时无法读取，已跳过。");
-                return true;
-            }
             finally
             {
-                if (copy != null && !gallery.Collected.Any(i => FileRules.SameFile(i.Path, copy)) && File.Exists(copy)) File.Delete(copy);
+                if (copy != null && !gallery.ContainsCollected(copy) && File.Exists(copy)) File.Delete(copy);
             }
         }
 
@@ -266,7 +304,18 @@ namespace ScreenLine
             processing.Add(item.Path);
             try
             {
-                ImageContent image = await Task.Run(() => ImageContent.Read(item.Path));
+                ImageContent image = null;
+                try { image = await Task.Run(() => ImageContent.Read(item.Path)); }
+                catch (Exception error)
+                {
+                    if (!IsBadImage(error)) throw;
+                    // 坏图或无法解码：旧实现只吞异常、不更新 Written，Tick 每 2 秒又来一次，
+                    // 反复读盘并把日志撑爆；这里记一次日志并终止对该文件的重试。
+                    try { gallery.Store.Log(error); }
+                    catch (Exception) { }
+                    StopRefreshing(item);
+                    return;
+                }
                 if (!disposed && gallery.Collected.Contains(item))
                 {
                     item.Image = image;
@@ -275,8 +324,25 @@ namespace ScreenLine
                 }
             }
             catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
             catch (NotSupportedException) { }
+            catch (Exception error)
+            {
+                // 非预期异常同样要终止重试，避免无限刷新与日志膨胀。
+                try { gallery.Store.Log(error); }
+                catch (Exception) { }
+                StopRefreshing(item);
+            }
             finally { processing.Remove(item.Path); }
+        }
+
+        // 把 Written 对齐到当前文件时间，让 Tick 不再把同一张图当成「已更新」反复刷新。
+        // 这里只负责让 Tick 不再命中，文件本身是否可读由 Prune/后续刷新处理，
+        // 所以任何异常都吞掉——否则会从 async void Refresh 逃逸到全局处理器。
+        static void StopRefreshing(CaptureItem item)
+        {
+            try { item.Written = File.GetLastWriteTimeUtc(item.Path); }
+            catch (Exception) { }
         }
 
         async void ReadClipboard()
